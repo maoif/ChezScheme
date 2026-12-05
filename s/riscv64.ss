@@ -416,6 +416,14 @@
     [(op (x fpur) (y fpur) (z fpur))
      `(set! ,(make-live-info) ,x (asm ,info ,(asm-fpop-2 op) ,y ,z))])
 
+  (define-instruction value (isel< isel<= isel= isel> isel>= iselu<)
+    [(op (z ur) (x ur) (y ur) (u ur) (v ur))
+     `(set! ,(make-live-info) ,z (asm ,null-info ,(asm-select op) ,x ,y ,u ,v))])
+
+  (define-instruction value (fpsel< fpsel<= fpsel=)
+    [(op (z ur) (x fpur) (y fpur) (u ur) (v ur))
+     `(set! ,(make-live-info) ,z (asm ,null-info ,(asm-select op) ,x ,y ,u ,v))])
+
   ;; pred all return multiple values
   (define-instruction pred (fp= fp< fp<=)
     [(op (x fpur) (y fpur))
@@ -632,6 +640,7 @@
                     asm-read-performance-monitoring-counter asm-read-time-stamp-counter asm-inc-cc-counter
                     asm-enter asm-sll asm-srl asm-sra asm-fpsqrt asm-fptrunc asm-fpt
                     asm-cas asm-relop asm-fp-relop asm-fpop-2 asm-fpfma asm-save-flrv asm-restore-flrv
+                    asm-select
                     asm-direct-jump asm-indirect-jump asm-literal-jump asm-condition-code
                     asm-jump asm-conditional-jump asm-library-jump
                     asm-get-tc asm-activate-thread asm-deactivate-thread asm-unactivate-thread
@@ -674,12 +683,15 @@
   (define-op sll  bin-op #b0110011 #b001 #b0000000)
   (define-op srl  bin-op #b0110011 #b101 #b0000000)
   (define-op sra  bin-op #b0110011 #b101 #b0100000)
+  ;; Zicond is mandatory in RVA23U64.
+  (define-op czero.eqz bin-op #b0110011 #b101 #b0000111)
+  (define-op czero.nez bin-op #b0110011 #b111 #b0000111)
   (define-op fmadd.d fma-op #b1000011)
   (define-op fadd.d bin-op #b1010011 #b111 #b0000001) ; #b111: dynamic rounding mode
   (define-op fsub.d bin-op #b1010011 #b111 #b0000101) ; #b111: dynamic rounding mode
   (define-op fmul.d bin-op #b1010011 #b111 #b0001001) ; #b111: dynamic rounding mode
   (define-op fdiv.d bin-op #b1010011 #b111 #b0001101) ; #b111: dynamic rounding mode
-  (define-op fmin.d bin-op #b1010011 #b000 #b0010101)
+  (define-op fsgnj.d bin-op #b1010011 #b000 #b0010001)
   (define-op feq.d bin-op #b1010011 #b010 #b1010001)
   (define-op flt.d bin-op #b1010011 #b001 #b1010001)
   (define-op fle.d bin-op #b1010011 #b000 #b1010001)
@@ -1322,17 +1334,40 @@
                                       [else (bad!)])
                                     (asm-conditional-jump info l1 l2 offset))])))))))
 
-  (define-who asm-fp-relop
+  (define-who emit-fp-compare
+    (lambda (op x y code*)
+      (case op
+        [(fp= fpsel=) (emit feq.d %cond x y code*)]
+        [(fp< fpsel<) (emit flt.d %cond x y code*)]
+        [(fp<= fpsel<=) (emit fle.d %cond x y code*)]
+        [else (sorry! who "unrecognized op ~s" op)])))
+
+  (define (emit-select-bits dest u v code*)
+    ;; Read both inputs before writing an aliased destination.
+    (emit czero.eqz %scratch0 u %cond
+      (emit czero.nez %scratch1 v %cond
+        (emit or dest %scratch0 %scratch1 code*))))
+
+  (define asm-select
+    (lambda (op)
+      (lambda (code* dest x y u v)
+        (Trivit (dest x y u v)
+          (let ([tail (emit-select-bits dest u v code*)])
+            (case op
+              [(isel<) (emit slt %cond x y tail)]
+              [(isel>) (emit slt %cond y x tail)]
+              [(isel<=) (emit slt %cond y x (emit xori %cond %cond 1 tail))]
+              [(isel>=) (emit slt %cond x y (emit xori %cond %cond 1 tail))]
+              [(iselu<) (emit sltu %cond x y tail)]
+              [(isel=) (emit xor %cond x y (emit sltiu %cond %cond 1 tail))]
+              [else (emit-fp-compare op x y tail)]))))))
+
+  (define asm-fp-relop
     (lambda (info)
       (lambda (l1 l2 offset x y)
         (Trivit (x y)
           (values
-           (let ([op (info-condition-code-type info)])
-             (case op
-               [(fp=) (emit feq.d %cond x y '())]
-               [(fp<) (emit flt.d %cond x y '())]
-               [(fp<=) (emit fle.d %cond x y '())]
-               [else (sorry! who "unrecognized op ~s" op)]))
+           (emit-fp-compare (info-condition-code-type info) x y '())
            (asm-conditional-jump info l1 l2 offset))))))
 
   (define asm-read-performance-monitoring-counter
@@ -1483,7 +1518,7 @@
                     (if double?
                         (emit fld dest %scratch0 n code*)
                         (emit flw dest %scratch0 n code*)))]
-             [else (emit fmin.d dest src src code*)])]))))
+             [else (emit fsgnj.d dest src src code*)])]))))
 
   (define-who asm-single->double
     (lambda (code* dest src)

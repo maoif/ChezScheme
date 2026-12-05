@@ -63,6 +63,7 @@
     [%Cfparg6                 %v5   #f  5 fp]
     [%Cfparg7                 %v6   #f  6 fp]
     [%Cfparg8                 %v7   #f  7 fp]
+    [%fpscratch              %v22  #f 22 fp]
     ;; etc., but FP registers v8-v15 are preserved
     ))
 
@@ -415,6 +416,10 @@
                      `(asm ,null-info ,(asm-store type) ,x ,y ,w ,u)))
                  `(asm ,null-info ,(asm-store type) ,x ,y ,w ,z)))))]))
 
+  (define-instruction effect (fill-four-words)
+    [(op (address ur) (fill ur))
+     `(asm ,null-info ,asm-fill-four-words ,address ,fill)])
+
   (define-instruction value (load-single->double)
     [(op (x fpur) (y fpmem))
      (let ([u (make-tmp 'u 'fp)])
@@ -481,6 +486,10 @@
   (define-instruction value (fpsqrt)
     [(op (x fpur) (y fpur))
      `(set! ,(make-live-info) ,x (asm ,info ,asm-fpsqrt ,y))])
+
+  (define-instruction value (fpmin fpmax)
+    [(op (z fpur) (x fpur) (y fpur) (nan fpur))
+     `(set! ,(make-live-info) ,z (asm ,null-info ,(asm-fpminmax op) ,x ,y ,nan))])
 
   (define-instruction value (fpround fpfloor fpceiling fptruncate)
     [(op (x fpur) (y fpur))
@@ -809,6 +818,7 @@
 ;;; SECTION 3: assembler
 (module asm-module (; required exports
                      asm-move asm-move/extend asm-load asm-store asm-swap asm-library-call asm-library-call! asm-library-jump
+                     asm-fill-four-words
                      asm-mul asm-smulh asm-div asm-add asm-sub asm-logand asm-logor asm-logxor
                      asm-pop-multiple asm-shiftop asm-logand asm-lognot asm-cmp/asr63 asm-popcount
                      asm-logtest asm-fp-relop asm-relop asm-push-multiple asm-push-fpmultiple asm-pop-fpmultiple
@@ -818,7 +828,7 @@
                      asm-fpmove-single asm-fl-cvt asm-fpt asm-fpmove asm-fpcastto asm-fpcastfrom
                      asm-fptrunc asm-fpsingle
                      asm-lock asm-lock+/- asm-cas asm-fence
-                     asm-fpop-2 asm-fpsqrt asm-fpround asm-fpfma asm-c-simple-call
+                     asm-fpop-2 asm-fpsqrt asm-fpminmax asm-fpround asm-fpfma asm-c-simple-call
                      asm-return asm-c-return asm-size
                      asm-enter asm-foreign-call asm-foreign-callable
                      asm-debug
@@ -1003,6 +1013,7 @@
   (define-op strf/preidx  load-idx-op  #b00 #b1 #b11)
 
   (define-op ldrp/postidx loadp-idx-op  #b10 #b0 #b001 #b1) ; selectors are at bits 30 (opc), 26, 23, and 22 (L)
+  (define-op strp         loadp-idx-op  #b10 #b0 #b010 #b0)
   (define-op strp/preidx  loadp-idx-op  #b10 #b0 #b011 #b0)
 
   (define-op ldrpf/postidx loadp-idx-op  #b01 #b1 #b001 #b1)
@@ -1972,6 +1983,12 @@
                       [else (sorry! who "unexpected mref type ~s" type)]))]
                 [else (sorry! who "expected %zero index or 0 offset, got ~s and ~s" index offset)])))))))
 
+  (define asm-fill-four-words
+    (lambda (code* address fill)
+      (Trivit (address fill)
+        (emit strp fill fill address 16
+          (emit strp fill fill address 0 code*)))))
+
   (define-who asm-fpop-2
     (lambda (op)
       (lambda (code* dest src1 src2)
@@ -1992,6 +2009,18 @@
     (lambda (code* dest src)
       (Trivit (dest src)
         (emit fsqrt dest src code*))))
+
+  (define asm-fpminmax
+    (lambda (op)
+      (lambda (code* dest x y nan)
+        (Trivit (dest x y nan)
+          ;; Use the strict ordered condition so a tie picks y.
+          ;; An unordered comparison sets V.
+          (let ([scratch `(reg . ,%fpscratch)]
+                [less-or-greater (if (eq? op 'fpmin) 'cc 'gt)])
+            (emit fcmp x y
+              (emit fcsel scratch x y less-or-greater
+                (emit fcsel dest nan scratch 'vs code*))))))))
 
   (define-who asm-fpround
     (lambda (op)

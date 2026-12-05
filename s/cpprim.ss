@@ -902,6 +902,21 @@
                      [else (super-size-expr e-fill)])]
                   [(immediate ,imm) (super-size-imm imm)]
                   [else (super-size-expr e-fill)]))))
+        (define (build-fill-four-words e-vec offset e-fill)
+          ;; Store from high to low, matching the order of the blocks.
+          (constant-case architecture
+            [(arm64)
+             (%inline fill-four-words
+               ,(%inline + ,(%inline + ,e-vec ,offset) (immediate ,data-disp))
+               ,e-fill)]
+            [else
+             (let ([address (make-tmp 'address 'uptr)])
+               `(let ([,address ,(%inline + ,e-vec ,offset)])
+                  ,(%seq
+                     (set! ,(%mref ,address ,(fx+ data-disp (fx* 3 ptr-bytes))) ,e-fill)
+                     (set! ,(%mref ,address ,(fx+ data-disp (fx* 2 ptr-bytes))) ,e-fill)
+                     (set! ,(%mref ,address ,(fx+ data-disp ptr-bytes)) ,e-fill)
+                     (set! ,(%mref ,address ,data-disp) ,e-fill))))]))
         (define build-fill-loop
           (lambda (e-vec e-bytes e-fill interrupt-trap?)
             (let ([Ltop (make-local-label 'Ltop)]
@@ -919,9 +934,9 @@
                                    (immediate ,(fx- ptr-bytes 1)))
                                 (immediate ,(fx- ptr-bytes)))]))])
               (bind #t ([e-fill (super-size e-fill)])
-                `(let ([,t ,len])
-                   (let ([,orig-t ,t]) ; will be unused if `t` is immediate
-                     (label ,Ltop
+                (let ()
+                  (define word-loop
+                    `(label ,Ltop
                        (if ,(%inline eq? ,t (immediate 0))
                            ,(if interrupt-trap?
                                 `(seq
@@ -935,7 +950,25 @@
                            ,(%seq
                              (set! ,t ,(%inline - ,t (immediate ,ptr-bytes)))
                              (set! ,(%mref ,e-vec ,t ,data-disp) ,e-fill)
-                             (goto ,Ltop))))))))))
+                             (goto ,Ltop)))))
+                  (define (bulk-fill)
+                    (let ([Lbulk (make-local-label 'Lbulk)]
+                          [chunk (fx* 4 ptr-bytes)])
+                      `(label ,Lbulk
+                         (if ,(%inline u< ,t (immediate ,chunk))
+                             ,word-loop
+                             ,(%seq
+                               (set! ,t ,(%inline - ,t (immediate ,chunk)))
+                               ,(build-fill-four-words e-vec t e-fill)
+                               (goto ,Lbulk))))))
+                  `(let ([,t ,len])
+                     (let ([,orig-t ,t]) ; keep the full length for the fuel charge
+                       ,(constant-case architecture
+                          [(arm64 loongarch64 riscv64)
+                           (if (or (fx= elt-bytes 1) (fx= elt-bytes ptr-bytes))
+                               (bulk-fill)
+                               word-loop)]
+                          [else word-loop]))))))))
         (define build-fill
          (lambda (e-vec e-bytes e-fill interrupt-trap?)
           ; NB: caller must bind e-vec and e-fill
@@ -5163,6 +5196,11 @@
         (lambda (min?)
           (lambda (e1 e2)
             (constant-case architecture
+              [(arm64 loongarch64)
+               (bind 'always fp (e1 e2)
+                 `(unboxed-fp
+                    (inline ,(make-info-unboxed-args '(#t #t #t))
+                      ,(if min? %fpmin %fpmax) ,e1 ,e2 (quote +nan.0))))]
               [(x86_64)
                ;; branchless NaN-propagating min/max via %fpmin/%fpmax
                ;; (see asm-fpminmax in x86_64.ss); minsd/maxsd tie to the
@@ -5239,7 +5277,7 @@
         (define-inline 3 flround
           [(e)
            (constant-case fpround-instruction
-             [(#t) (build-fp-op-1 %fpround e)]
+             [(#t round-only) (build-fp-op-1 %fpround e)]
              [else (build-fl-call (lookup-c-entry flround) e)])])
         (define-inline 3 flfloor
           [(e)
