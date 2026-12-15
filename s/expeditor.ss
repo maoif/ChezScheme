@@ -178,6 +178,7 @@
              (let ([term (getenv "TERM")])
                (cond
                  [(member term '("alacritty" "alacritty-direct")) 'alacritty]
+                 [(and (getenv "TMUX") (equal? (getenv "TERM_PROGRAM") "tmux")) 'tmux]
                  [(and (member term '("xterm" "xterm-256color"))
                        (getenv "KONSOLE_VERSION")
                        (not (or (getenv "TMUX") (getenv "STY"))))
@@ -324,6 +325,13 @@
                           (search (fx+ mid 1) hi)]
                          [else 2])))))]))))
 
+  ;; tmux 3.7 gives these text-presentation emoji modifier bases two
+  ;; cells even without a selector or modifier. Its other overrides for
+  ;; wide bases agree with Unicode East Asian Width.
+  (define (tmux-wide-emoji? c)
+    (memv (char->integer c)
+      '(#x261d #x26f9 #x270c #x270d #x1f3cb #x1f3cc #x1f574 #x1f575 #x1f590)))
+
   (define glyph-width
     (if-feature windows portable-glyph-width
       (let ([width (foreign-procedure "(cs)ee_char_width_scalar" (unsigned-32) int)])
@@ -333,6 +341,7 @@
             [(and (eq? terminal-width-policy 'konsole)
                   (eq? (char-grapheme-break-property c) 'Regional_Indicator))
              2]
+            [(and (eq? terminal-width-policy 'tmux) (tmux-wide-emoji? c)) 2]
             [else
              (let ([w (width (char->integer c))])
                (if (or (fx< w 0) (char=? c #\nul))
@@ -359,26 +368,39 @@
         (or (fx= i n)
             (and (printable-ascii? (string-ref s i)) (loop (fx+ i 1)))))))
 
-  (define (emoji-cluster? s start end)
+  (define (emoji-cluster-width s start end)
     (let* ([base (string-ref s start)]
+           [scalar (char->integer base)]
            [pictographic? (char-extended-pictographic? base)])
       (cond
-        [(eq? (char-grapheme-break-property base) 'Regional_Indicator)
-         (eq? (char-grapheme-break-property (string-ref s (fx+ start 1))) 'Regional_Indicator)]
-        ;; Alacritty uses scalar widths for these emoji sequences.
-        [(not (eq? terminal-width-policy 'alacritty))
-         (let loop ([i (fx+ start 1)])
-           (and (fx< i end)
-                (let ([c (string-ref s i)])
-                  (or (and (char=? c #\xFE0F)
-                           (or pictographic? (char<=? #\0 base #\9) (memv base '(#\# #\*))))
-                      (and pictographic?
-                           (or (fx<= #x1F3FB (char->integer c) #x1F3FF)
-                               (and (char=? c #\x200D)
-                                    (fx< (fx+ i 1) end)
-                                    (char-extended-pictographic? (string-ref s (fx+ i 1))))))
-                      (loop (fx+ i 1))))))]
-        [else #f])))
+        [(and (eq? (char-grapheme-break-property base) 'Regional_Indicator)
+              (eq? (char-grapheme-break-property (string-ref s (fx+ start 1))) 'Regional_Indicator))
+         2]
+        [(eq? terminal-width-policy 'alacritty) #f]
+        [else
+         (let loop ([i (fx+ start 1)] [width #f])
+           (if (fx= i end)
+               width
+               (let ([c (string-ref s i)])
+                 (cond
+                   ;; tmux renders a modifier separately after these
+                   ;; text-presentation bases, even after a selector.
+                   [(and (eq? terminal-width-policy 'tmux)
+                         (fx<= #x1f3fb (char->integer c) #x1f3ff)
+                         (tmux-wide-emoji? base)
+                         (not (memv scalar '(#x1f575 #x1f590))))
+                    #f]
+                   [(and (char=? c #\xFE0F)
+                         (or pictographic? (char<=? #\0 base #\9) (memv base '(#\# #\*))))
+                    (loop (fx+ i 1) 2)]
+                   [(and pictographic? (char=? c #\x200D)
+                         (fx< (fx+ i 1) end)
+                         (char-extended-pictographic? (string-ref s (fx+ i 1))))
+                    (loop (fx+ i 1) 2)]
+                   [(and pictographic? (fx<= #x1f3fb (char->integer c) #x1f3ff))
+                    (loop (fx+ i 1)
+                      (or width (if (eq? terminal-width-policy 'konsole) (glyph-width base) 2)))]
+                   [else (loop (fx+ i 1) width)]))))])))
 
   (defopt (make-layout prompt text cols [ascii? #f])
     (let* ([prefix (string-length prompt)]
@@ -393,31 +415,38 @@
             ;; starts track glyph placement separately so continuations at
             ;; an exact margin stay on the same row as their base.
             (let loop ([i 0] [row 0] [col 0] [starts '(0)]
-                       [cluster-start 0] [cluster-end 0] [emoji? #f])
+                       [cluster-start 0] [cluster-end 0] [emoji-width #f])
               (if (fx= i n)
                   (new-layout prompt text cols positions widths
                     (list->vector (reverse (if (fx= col cols) (cons n starts) starts)))
                     cluster-starts (vector-ref positions n))
-                  (let-values ([(cluster-start cluster-end emoji?)
+                  (let-values ([(cluster-start cluster-end emoji-width)
                                 (if (fx< i cluster-end)
-                                    (values cluster-start cluster-end emoji?)
+                                    (values cluster-start cluster-end emoji-width)
                                     (let* ([prompt? (fx< i prefix)]
                                            [s (if prompt? prompt text)]
                                            [start (if prompt? i (fx- i prefix))]
                                            [span (string-grapheme-span s start)])
                                       (values i (fx+ i span)
-                                        (and (fx> span 1) (emoji-cluster? s start (fx+ start span))))))])
+                                        (and (fx> span 1) (emoji-cluster-width s start (fx+ start span))))))])
                     (let* ([c (layout-char prompt text prefix i)]
                            ;; Terminals commonly render these emoji sequences
                            ;; as a two-cell glyph. Editing still uses scalar
                            ;; indices, with interior positions after the glyph.
                            [width (cond
-                                    [emoji? (if (fx= i cluster-start) 2 0)]
+                                    [emoji-width (if (fx= i cluster-start) emoji-width 0)]
+                                    ;; tmux joins the code point immediately after
+                                    ;; ZWJ to the preceding cell, including Indic
+                                    ;; conjuncts within a grapheme cluster.
+                                    [(and (eq? terminal-width-policy 'tmux)
+                                          (fx> i cluster-start)
+                                          (char=? (layout-char prompt text prefix (fx- i 1)) #\x200d))
+                                     0]
                                     [(printable-ascii? c) 1]
                                     [else (glyph-width c)])]
                            [encoding
                             (cond
-                              [(and emoji? (fx< cols 2) (fx> i cluster-start)) 'skip]
+                              [(and emoji-width (fx> emoji-width cols) (fx> i cluster-start)) 'skip]
                               [(or (fx< width 0) (fx> width cols)
                                    (and (fx= width 0) (or (fx= i 0) (fx= i prefix))))
                                'replace]
@@ -431,7 +460,7 @@
                       (vector-set! cluster-starts i cluster-start)
                       (vector-set! positions (fx+ i 1) (fx+ (fx* row cols) col))
                       (loop (fx+ i 1) row col (if wrap? (cons i starts) starts)
-                        cluster-start cluster-end emoji?)))))))))
+                        cluster-start cluster-end emoji-width)))))))))
 
   (define (layout-edit-anchor layout col)
     (let ([prefix (string-length (layout-prompt layout))]
