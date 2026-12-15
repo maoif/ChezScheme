@@ -2294,16 +2294,16 @@
 
 (define ee-command-repeat
   (lambda (ee entry c)
-    (define (digit-value c) (char- c #\0))
     (eestate-repeat-count-set! ee
-      (let ([c (ee-peek-char)])
-        (if (and (not (eof-object? c)) (char-numeric? c))
-            (let loop ([n (digit-value (ee-read-char))])
-              (let ([c (ee-peek-char)])
-                (if (and (not (eof-object? c)) (char-numeric? c))
-                    (loop (+ (* n 10) (digit-value (ee-read-char))))
-                    n)))
-            (ee-default-repeat))))
+      (let loop ([count #f])
+        (let ([c (ee-peek-char)])
+          (cond
+            [(and (char? c) (char<=? #\0 c #\9))
+             (loop (+ (* (or count 0) 10) (char- (ee-read-char) #\0)))]
+            [count count]
+            ; A non-ASCII numeric key without an explicit count dispatches once.
+            [(and (char? c) (char-numeric? c)) 1]
+            [else (ee-default-repeat)]))))
     entry))
 
 (module (ee-history-bwd ee-history-fwd
