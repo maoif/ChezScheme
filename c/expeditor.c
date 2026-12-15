@@ -737,7 +737,6 @@ static void s_ee_set_color(int color_id, IBOOL background) {
 
 #else /* WIN32 */
 
-#include <limits.h>
 #ifdef DISABLE_CURSES
 # include "nocurses.h"
 #elif defined(SOLARIS)
@@ -774,17 +773,6 @@ extern int wcwidth(wchar_t);
 # define HANDLE_SIGWINCH
 #endif
 
-#ifdef USE_MBRTOWC_L
-static locale_t the_locale;
-static locale_t uselocale_alt(locale_t l) {
-  locale_t old = the_locale;
-  the_locale = l;
-  return old;
-}
-# define uselocale(v) uselocale_alt(v)
-# define mbrtowc(pwc, s, n, ps) mbrtowc_l(pwc, s, n, ps, the_locale)
-#endif
-
 /* locally defined functions */
 static int eeputc(tputsputcchar c);
 #ifdef HANDLE_SIGWINCH
@@ -792,7 +780,7 @@ static void handle_sigwinch(int sig);
 #endif
 
 #ifdef HANDLE_SIGWINCH
-static IBOOL winched = 0;
+static volatile sig_atomic_t winched = 0;
 static void handle_sigwinch(UNUSED int sig) {
   winched = 1; 
 }
@@ -803,10 +791,8 @@ static void handle_sigwinch(UNUSED int sig) {
 
 static IBOOL disable_auto_margin = 0, avoid_last_column = 0;
 #ifndef NO_USELOCALE
-static locale_t term_locale;
+static locale_t term_width_locale;
 #endif
-static mbstate_t term_in_mbs;
-static mbstate_t term_out_mbs;
 
 static IBOOL s_ee_init_term(iptr in, iptr out) {
   int errret;
@@ -881,10 +867,13 @@ static IBOOL s_ee_init_term(iptr in, iptr out) {
 #endif
 
 #ifndef NO_USELOCALE
-    term_locale = newlocale(LC_ALL_MASK, "", NULL);
+    /* Only wcwidth needs a locale. The terminal stream is always UTF-8. */
+    term_width_locale = newlocale(LC_CTYPE_MASK, "C.UTF-8", NULL);
+    if (!term_width_locale)
+      term_width_locale = newlocale(LC_CTYPE_MASK, "en_US.UTF-8", NULL);
+    if (!term_width_locale)
+      term_width_locale = newlocale(LC_CTYPE_MASK, "UTF-8", NULL);
 #endif
-    memset(&term_out_mbs, 0, sizeof(term_out_mbs));
-    memset(&term_in_mbs, 0, sizeof(term_in_mbs));
 
     init_status = 1;
   } else {
@@ -894,70 +883,111 @@ static IBOOL s_ee_init_term(iptr in, iptr out) {
   return init_status;
 }
 
-/* returns char, eof, #t (winched), or #f (nothing ready), the latter
-   only if blockp is false */
-static ptr s_ee_read_char(IBOOL blockp) {
-  ptr msg; int fd = STDIN_FD; int n; char buf[1]; wchar_t wch; size_t sz;
+static int ee_read_byte(IBOOL blockp, unsigned char *byte) {
+  int fd = STDIN_FD;
 #ifdef PTHREADS
   ptr tc = get_thread_context();
 #endif
 
-  do {
+  if (!blockp
+#ifdef PTHREADS
+      || DISABLECOUNT(tc) == FIX(0)
+#endif
+     ) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    int n, read_errno;
+
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | NOBLOCK) < 0) return -1;
+    n = READ(fd, byte, 1);
+    read_errno = errno;
+    fcntl(fd, F_SETFL, flags & ~NOBLOCK);
+#ifdef PTHREADS
+    if (blockp && n < 0 && (read_errno == EAGAIN || read_errno == EWOULDBLOCK)) {
+      deactivate_thread(tc);
+      n = READ(fd, byte, 1);
+      read_errno = errno;
+      reactivate_thread(tc);
+    }
+#endif
+    errno = read_errno;
+    return n;
+  }
+
+  return READ(fd, byte, 1);
+}
+
+/* returns char, eof, #t (winched), or #f (nothing ready), the latter
+   only if blockp is false */
+static ptr s_ee_read_char(IBOOL blockp) {
+  /* A partial UTF-8 sequence survives resize and nonblocking reads. */
+  static U32 scalar;
+  static int remaining;
+  static unsigned char lower, upper;
+  static int pending_byte = -1;
+
+  for (;;) {
+    unsigned char byte;
+
 #ifdef HANDLE_SIGWINCH
     if (winched) { winched = 0; return Strue; }
 #endif
-#ifdef PTHREADS
-    if (!blockp || DISABLECOUNT(tc) == FIX(0)) {
-      fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | NOBLOCK);
-      n = READ(fd, buf, 1);
-      fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) & ~NOBLOCK);
-      if (n < 0 && errno == EWOULDBLOCK) {
-        if (!blockp) return Sfalse;
-        deactivate_thread(tc);
-        n = READ(fd, buf, 1);
-        reactivate_thread(tc);
+    if (pending_byte >= 0) {
+      byte = pending_byte;
+      pending_byte = -1;
+    } else {
+      int n = ee_read_byte(blockp, &byte);
+      if (n < 0) {
+        if (errno == EINTR) continue;
+        if (!blockp && (errno == EAGAIN || errno == EWOULDBLOCK)) return Sfalse;
+        remaining = 0;
+        S_error1("expeditor", "error reading from console: ~a", S_strerror(errno));
+        return Svoid;
       }
-    } else {
-      n = READ(fd, buf, 1);
-    }
-#else /* PTHREADS */
-    if (!blockp) {
-      fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | NOBLOCK);
-      n = READ(fd, buf, 1);
-      fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) & ~NOBLOCK);
-      if (n < 0 && errno == EWOULDBLOCK) return Sfalse;
-    } else {
-      n = READ(fd, buf, 1);
-    }
-#endif /* PTHREADS */
-
-    if (n == 1) {
-      if (buf[0] == '\0') {
-        return Schar('\0');
-      } else {
-#ifndef NO_USELOCALE
-        locale_t old_locale = uselocale(term_locale);
-#endif
-        sz = mbrtowc(&wch, buf, 1, &term_out_mbs);
-#ifndef NO_USELOCALE
-        uselocale(old_locale);
-#endif
-        if (sz == 1) {
-          return Schar(wch);
+      if (n == 0) {
+        if (remaining != 0) {
+          remaining = 0;
+          return Schar(0xfffd);
         }
+        return Seof_object;
       }
-    } else
-      sz = 0;
+    }
 
-  } while ((n < 0 && errno == EINTR) || (n == 1 && sz == (size_t)-2));
+    if (remaining != 0) {
+      if (byte < lower || byte > upper) {
+        /* Replace the malformed prefix and read this byte again as a lead. */
+        remaining = 0;
+        pending_byte = byte;
+        return Schar(0xfffd);
+      }
+      scalar = (scalar << 6) | (byte & 0x3f);
+      if (--remaining == 0) return Schar(scalar);
+      lower = 0x80;
+      upper = 0xbf;
+    } else {
+      if (byte < 0x80) return Schar(byte);
 
-  if (n == 0) return Seof_object;
-
-  msg = S_strerror(errno);
-  S_error1("expeditor", "error reading from console: ~a", msg);
-
-  memset(&term_out_mbs, 0, sizeof(term_out_mbs));
-  return Svoid;
+      /* Restrict the second byte to exclude overlong encodings, surrogates
+         and values beyond U+10FFFF. */
+      lower = 0x80;
+      upper = 0xbf;
+      if (byte >= 0xc2 && byte <= 0xdf) {
+        scalar = byte & 0x1f;
+        remaining = 1;
+      } else if (byte >= 0xe0 && byte <= 0xef) {
+        scalar = byte & 0x0f;
+        remaining = 2;
+        if (byte == 0xe0) lower = 0xa0;
+        if (byte == 0xed) upper = 0x9f;
+      } else if (byte >= 0xf0 && byte <= 0xf4) {
+        scalar = byte & 0x07;
+        remaining = 3;
+        if (byte == 0xf0) lower = 0x90;
+        if (byte == 0xf4) upper = 0x8f;
+      } else {
+        return Schar(0xfffd);
+      }
+    }
+  }
 }
 
 /* returns a pair of positive integers */
@@ -1362,42 +1392,52 @@ static ptr s_ee_get_clipboard(void) {
 }
 
 static int s_ee_write_char(wchar_t wch) {
-  int width;
-  char buf[MB_LEN_MAX]; size_t n;
-#ifndef NO_USELOCALE
-  locale_t old = uselocale(term_locale);
-#endif
+  U32 scalar = (U32)wch;
+  unsigned char buf[4];
+  size_t n;
 
-  n = wcrtomb(buf, wch, &term_in_mbs);
-  if (n == (size_t)-1) {
-    putchar('?');
+  if (scalar > 0x10ffff || (scalar >= 0xd800 && scalar <= 0xdfff))
+    scalar = 0xfffd;
+
+  if (scalar < 0x80) {
+    buf[0] = scalar;
+    n = 1;
+  } else if (scalar < 0x800) {
+    buf[0] = 0xc0 | (scalar >> 6);
+    buf[1] = 0x80 | (scalar & 0x3f);
+    n = 2;
+  } else if (scalar < 0x10000) {
+    buf[0] = 0xe0 | (scalar >> 12);
+    buf[1] = 0x80 | ((scalar >> 6) & 0x3f);
+    buf[2] = 0x80 | (scalar & 0x3f);
+    n = 3;
   } else {
-    fwrite(buf, 1, n, stdout);
+    buf[0] = 0xf0 | (scalar >> 18);
+    buf[1] = 0x80 | ((scalar >> 12) & 0x3f);
+    buf[2] = 0x80 | ((scalar >> 6) & 0x3f);
+    buf[3] = 0x80 | (scalar & 0x3f);
+    n = 4;
   }
 
-  width = wcwidth(wch);
-
-#ifndef NO_USELOCALE
-  uselocale(old);
-#endif
-
-  return width;
+  fwrite(buf, 1, n, stdout);
+  return s_ee_char_width((wchar_t)scalar);
 }
 
 static int s_ee_char_width(wchar_t wch)
 {
-  int width;
 #ifndef NO_USELOCALE
-  locale_t old = uselocale(term_locale);
+  if (term_width_locale) {
+#ifdef USE_WCWIDTH_L
+    return wcwidth_l(wch, term_width_locale);
+#else
+    locale_t old = uselocale(term_width_locale);
+    int width = wcwidth(wch);
+    uselocale(old);
+    return width;
 #endif
-
-  width = wcwidth(wch);
-
-#ifndef NO_USELOCALE
-  uselocale(old);
+  }
 #endif
-
-  return width;
+  return wcwidth(wch);
 }
 
 /* see Windows s_ee_set_color for color-index meanings */

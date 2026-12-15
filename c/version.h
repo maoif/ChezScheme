@@ -232,7 +232,7 @@ typedef int tputsputcchar;
 #define NSECMTIME(sb) (sb).st_mtimespec.tv_nsec
 #define ICONV_INBUF_TYPE const char **
 #define USE_NETBSD_UUID
-#define USE_MBRTOWC_L
+#define USE_WCWIDTH_L
 #endif
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
