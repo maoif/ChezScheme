@@ -825,6 +825,7 @@ static void s_ee_set_color(int color_id, IBOOL background) {
 #include <termios.h>
 #include <signal.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/ioctl.h>
 #include <wchar.h>
 #include <locale.h>
@@ -954,37 +955,65 @@ static IBOOL s_ee_init_term(iptr in, iptr out) {
   return init_status;
 }
 
+enum { EE_READ_NOT_READY = -2 };
+
 static int ee_read_byte(IBOOL blockp, unsigned char *byte) {
   int fd = STDIN_FD;
+  int flags_to_restore = -1;
+  int n, read_errno;
 #ifdef PTHREADS
   ptr tc = get_thread_context();
+  IBOOL can_deactivate = DISABLECOUNT(tc) == FIX(0);
 #endif
 
   if (!blockp
 #ifdef PTHREADS
-      || DISABLECOUNT(tc) == FIX(0)
+      || can_deactivate
 #endif
      ) {
     int flags = fcntl(fd, F_GETFL, 0);
-    int n, read_errno;
 
-    if (flags < 0 || fcntl(fd, F_SETFL, flags | NOBLOCK) < 0) return -1;
-    n = READ(fd, byte, 1);
-    read_errno = errno;
-    fcntl(fd, F_SETFL, flags & ~NOBLOCK);
-#ifdef PTHREADS
-    if (blockp && n < 0 && (read_errno == EAGAIN || read_errno == EWOULDBLOCK)) {
-      deactivate_thread(tc);
-      n = READ(fd, byte, 1);
-      read_errno = errno;
-      reactivate_thread(tc);
+    if (flags < 0) return -1;
+    if (!(flags & NOBLOCK)) {
+      if (fcntl(fd, F_SETFL, flags | NOBLOCK) < 0) return -1;
+      flags_to_restore = flags;
     }
-#endif
-    errno = read_errno;
-    return n;
   }
 
-  return READ(fd, byte, 1);
+  n = READ(fd, byte, 1);
+  read_errno = errno;
+  if (flags_to_restore >= 0) {
+    int status;
+    do {
+      status = fcntl(fd, F_SETFL, flags_to_restore);
+    } while (status < 0 && errno == EINTR);
+    if (status < 0) return -1;
+  }
+
+  if (n < 0 && (read_errno == EAGAIN || read_errno == EWOULDBLOCK)) {
+    if (!blockp) return EE_READ_NOT_READY;
+#ifdef PTHREADS
+    if (can_deactivate) deactivate_thread(tc);
+#endif
+    if (flags_to_restore >= 0) {
+      n = READ(fd, byte, 1);
+    } else {
+      /* Keep inherited nonblocking mode while waiting for input. */
+      struct pollfd pfd = {fd, POLLIN, 0};
+      do {
+        n = poll(&pfd, 1, -1);
+        if (n <= 0) break;
+        n = READ(fd, byte, 1);
+      } while (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+    }
+    read_errno = errno;
+#ifdef PTHREADS
+    if (can_deactivate) reactivate_thread(tc);
+#endif
+  }
+
+  errno = read_errno;
+  return n;
 }
 
 /* returns char, eof, #t (winched), or #f (nothing ready), the latter
@@ -1007,9 +1036,9 @@ static ptr s_ee_read_char(IBOOL blockp) {
       pending_byte = -1;
     } else {
       int n = ee_read_byte(blockp, &byte);
+      if (n == EE_READ_NOT_READY) return Sfalse;
       if (n < 0) {
         if (errno == EINTR) continue;
-        if (!blockp && (errno == EAGAIN || errno == EWOULDBLOCK)) return Sfalse;
         remaining = 0;
         S_error1("expeditor", "error reading from console: ~a", S_strerror(errno));
         return Svoid;
