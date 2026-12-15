@@ -31,6 +31,7 @@ static ptr s_ee_get_screen_size(void);
 static void s_ee_raw(void);
 static void s_ee_noraw(void);
 static void s_ee_enter_am_mode(void);
+static IBOOL s_ee_delayed_wrap(void);
 static void s_ee_exit_am_mode(void);
 static void s_ee_pause(void);
 static void s_ee_nanosleep(U32 secs, U32 nanosecs);
@@ -409,6 +410,8 @@ static void s_ee_nosignal(void) {
 }
 
 static void s_ee_enter_am_mode(void) { return; }
+
+static IBOOL s_ee_delayed_wrap(void) { return 0; }
 
 static void s_ee_exit_am_mode(void) { return; }
 
@@ -1226,6 +1229,10 @@ static void s_ee_nosignal(void) {
   set_stdin_attr(&new_termios, "nosignal");
 }
 
+static IBOOL s_ee_delayed_wrap(void) {
+  return auto_right_margin && eat_newline_glitch;
+}
+
 static void s_ee_enter_am_mode(void) {
   if (disable_auto_margin) {
     tputs(enter_am_mode, 1, eeputc);
@@ -1603,6 +1610,7 @@ void S_expeditor_init(void) {
   Sforeign_symbol("(cs)ee_signal", (void *)s_ee_signal);
   Sforeign_symbol("(cs)ee_nosignal", (void *)s_ee_nosignal);
   Sforeign_symbol("(cs)ee_enter_am_mode", (void *)s_ee_enter_am_mode);
+  Sforeign_symbol("(cs)ee_delayed_wrap", (void *)s_ee_delayed_wrap);
   Sforeign_symbol("(cs)ee_exit_am_mode", (void *)s_ee_exit_am_mode);
   Sforeign_symbol("(cs)ee_set_color", (void *)s_ee_set_color);
   Sforeign_symbol("(cs)ee_pause", (void *)s_ee_pause);
