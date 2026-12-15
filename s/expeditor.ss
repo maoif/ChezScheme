@@ -133,7 +133,7 @@
 
   (define init-term (foreign-procedure "(cs)ee_init_term" (iptr iptr) boolean))
   (define $ee-read-char (foreign-procedure "(cs)ee_read_char" (boolean) scheme-object))
-  (define $ee-write-char (foreign-procedure "(cs)ee_write_char" (wchar_t) void))
+  (define $ee-write-char (foreign-procedure "(cs)ee_write_char_scalar" (unsigned-32) void))
   (define ee-flush (foreign-procedure "(cs)ee_flush" () void))
   (define get-screen-size (foreign-procedure "(cs)ee_get_screen_size" () scheme-object))
   (define raw-mode (foreign-procedure "(cs)ee_raw" () void))
@@ -219,12 +219,13 @@
  ; of a screen line.
   (define (ee-write-char c)
     (set! cursor-col (fx+ cursor-col 1))
-    (if (fx= cursor-col cols)
-        (begin
-          (exit-am-mode)
-          ($ee-write-char c)
-          (enter-am-mode))
-        ($ee-write-char c)))
+    (let ([scalar (char->integer c)])
+      (if (fx= cursor-col cols)
+          (begin
+            (exit-am-mode)
+            ($ee-write-char scalar)
+            (enter-am-mode))
+          ($ee-write-char scalar))))
 
  ; comments regarding ee-write-char above apply also to ee-display-string
   (define (ee-display-string s)

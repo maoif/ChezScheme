@@ -23,8 +23,8 @@
 /* locally defined functions */
 static IBOOL s_ee_init_term(iptr in, iptr out);
 static ptr s_ee_read_char(IBOOL blockp);
-static int s_ee_write_char(wchar_t c);
-static int s_ee_char_width(wchar_t c);
+static int s_ee_write_char_scalar(U32 scalar);
+static int s_ee_char_width_scalar(U32 scalar);
 static void s_ee_set_color(int color_id, IBOOL background);
 static void s_ee_flush(void);
 static ptr s_ee_get_screen_size(void);
@@ -92,12 +92,23 @@ static ptr s_ee_read_char(IBOOL blockp) {
   ptr tc;
 #endif /* PTHREADS */
   BOOL succ;
-  static wchar_t buf[20];
+  /* Drain a repeated sequence of scalars with any replacements on either
+     side before reading another console record. An unpaired high surrogate
+     waits separately across nonblocking reads and resize notifications. */
+  static U32 buf[20];
   static int bufidx = 0;
   static int buflen = 0;
   static int rptcnt = 0;
+  static int replacements_before, replacements_after;
+  static U32 high_surrogate;
+  static int high_repeats;
+  static IBOOL eof_pending;
 
   for (;;) {
+    if (replacements_before != 0) {
+      --replacements_before;
+      return Schar(0xfffd);
+    }
     if (buflen != 0) {
       int i = bufidx++;
       if (bufidx == buflen) {
@@ -106,7 +117,15 @@ static ptr s_ee_read_char(IBOOL blockp) {
       }
       return Schar(buf[i]);
     }
-   
+    if (replacements_after != 0) {
+      --replacements_after;
+      return Schar(0xfffd);
+    }
+    if (eof_pending) {
+      eof_pending = 0;
+      return Seof_object;
+    }
+
     if (!blockp) {
        DWORD NumberOfEvents;
        if (!GetNumberOfConsoleInputEvents(hStdin, &NumberOfEvents))
@@ -133,16 +152,40 @@ static ptr s_ee_read_char(IBOOL blockp) {
       S_error1("expeditor", "error getting console info: ~a",
                  S_LastErrorString());
   
-    if (cNumRead == 0) return Seof_object;
+    if (cNumRead == 0) {
+      if (high_repeats == 0) return Seof_object;
+      replacements_before = high_repeats;
+      high_repeats = 0;
+      eof_pending = 1;
+      continue;
+    }
   
     switch(irInBuf[0].EventType) { 
       case KEY_EVENT: {
         KEY_EVENT_RECORD ker = irInBuf[0].Event.KeyEvent; 
-        rptcnt = ker.wRepeatCount;
-        if (ker.bKeyDown) {
-          wchar_t c;
+        if (ker.bKeyDown && ker.wRepeatCount != 0) {
+          U32 c = ker.uChar.UnicodeChar;
+          rptcnt = ker.wRepeatCount;
 
-          if ((c = ker.uChar.UnicodeChar)) {
+          if (c >= 0xd800 && c < 0xdc00) {
+            replacements_before = high_repeats;
+            high_surrogate = c;
+            high_repeats = rptcnt;
+          } else if (c >= 0xdc00 && c < 0xe000) {
+            buflen = 1;
+            if (high_repeats == 0) {
+              buf[0] = 0xfffd;
+            } else {
+              /* Match repeated high and low units, keeping excess units
+                 on their original sides of the matched scalars. */
+              if (rptcnt > high_repeats) {
+                replacements_after = rptcnt - high_repeats;
+                rptcnt = high_repeats;
+              }
+              high_repeats -= rptcnt;
+              buf[0] = 0x10000 + ((high_surrogate - 0xd800) << 10) + (c - 0xdc00);
+            }
+          } else if (c != 0) {
             /* translate ^<space> to nul */
             if (c == 0x20 && (ker.dwControlKeyState & (LEFT_CTRL_PRESSED|RIGHT_CTRL_PRESSED)))
               buf[0] = 0;
@@ -315,6 +358,10 @@ static ptr s_ee_read_char(IBOOL blockp) {
   
       default: 
         break; 
+    }
+    if (buflen != 0) {
+      replacements_before = high_repeats;
+      high_repeats = 0;
     }
   }
 }
@@ -639,13 +686,13 @@ static ptr s_ee_get_clipboard(void) {
   return x;
 }
 
-static int s_ee_write_char(wchar_t c) {
+static int ee_write_console(const WCHAR *units, DWORD count) {
   DWORD n;
   CONSOLE_SCREEN_BUFFER_INFO pre_info, post_info;
 
   GetConsoleScreenBufferInfo(hStdout, &pre_info);
 
-  WriteConsoleW(hStdout, &c, 1, &n, NULL);
+  WriteConsoleW(hStdout, units, count, &n, NULL);
 
   GetConsoleScreenBufferInfo(hStdout, &post_info);
 
@@ -658,10 +705,34 @@ static int s_ee_write_char(wchar_t c) {
   return post_info.dwCursorPosition.X - pre_info.dwCursorPosition.X;
 }
 
-static int s_ee_char_width(UNUSED wchar_t c)
+static int s_ee_write_char(wchar_t c) {
+  WCHAR unit = c;
+  return ee_write_console(&unit, 1);
+}
+
+static int s_ee_write_char_scalar(U32 scalar) {
+  WCHAR units[2];
+  DWORD count = 1;
+
+  if (scalar > 0x10ffff || (scalar >= 0xd800 && scalar < 0xe000))
+    scalar = 0xfffd;
+
+  if (scalar < 0x10000) {
+    units[0] = (WCHAR)scalar;
+  } else {
+    scalar -= 0x10000;
+    units[0] = (WCHAR)(0xd800 + (scalar >> 10));
+    units[1] = (WCHAR)(0xdc00 + (scalar & 0x3ff));
+    count = 2;
+  }
+
+  return ee_write_console(units, count);
+}
+
+static int s_ee_char_width_scalar(UNUSED U32 scalar)
 {
   /* There's no `wcwidth` on Windows. An editor can gather results
-     from `s_ee_write_char`, though. */
+     from `s_ee_write_char_scalar`, though. */
   return 1;
 }
 
@@ -1392,7 +1463,10 @@ static ptr s_ee_get_clipboard(void) {
 }
 
 static int s_ee_write_char(wchar_t wch) {
-  U32 scalar = (U32)wch;
+  return s_ee_write_char_scalar((U32)wch);
+}
+
+static int s_ee_write_char_scalar(U32 scalar) {
   unsigned char buf[4];
   size_t n;
 
@@ -1420,11 +1494,12 @@ static int s_ee_write_char(wchar_t wch) {
   }
 
   fwrite(buf, 1, n, stdout);
-  return s_ee_char_width((wchar_t)scalar);
+  return s_ee_char_width_scalar(scalar);
 }
 
-static int s_ee_char_width(wchar_t wch)
+static int s_ee_char_width_scalar(U32 scalar)
 {
+  wchar_t wch = (wchar_t)scalar;
 #ifndef NO_USELOCALE
   if (term_width_locale) {
 #ifdef USE_WCWIDTH_L
@@ -1464,6 +1539,10 @@ static void s_ee_set_color(int color_id, IBOOL background) {
 
 #endif /* WIN32 */
 
+static int s_ee_char_width(wchar_t wch) {
+  return s_ee_char_width_scalar((U32)wch);
+}
+
 static void s_ee_flush(void) {
   fflush(stdout);
 }
@@ -1480,8 +1559,11 @@ void S_expeditor_init(void) {
   Sforeign_symbol("(cs)ee_init_term", (void *)s_ee_init_term);
   Sforeign_symbol("(cs)ee_read_char", (void *)s_ee_read_char);
   Sforeign_symbol("(cs)ee_pending_winch", (void *)s_ee_pending_winch);
+  /* Keep the wchar_t entry points for clients such as Racket CS. */
   Sforeign_symbol("(cs)ee_write_char", (void *)s_ee_write_char);
   Sforeign_symbol("(cs)ee_char_width", (void *)s_ee_char_width);
+  Sforeign_symbol("(cs)ee_write_char_scalar", (void *)s_ee_write_char_scalar);
+  Sforeign_symbol("(cs)ee_char_width_scalar", (void *)s_ee_char_width_scalar);
   Sforeign_symbol("(cs)ee_set_color", (void *)s_ee_set_color);
   Sforeign_symbol("(cs)ee_flush", (void *)s_ee_flush);
   Sforeign_symbol("(cs)ee_get_screen_size", (void *)s_ee_get_screen_size);
