@@ -1191,22 +1191,58 @@ static void s_ee_line_feed(void) {
 #include <X11/Xlib.h>
 #include <X11/Xatom.h>
 #include <sys/select.h>
+
+static int (*pXGetWindowProperty)(Display *, Window, Atom, long, long, Bool, Atom, Atom *, int *, unsigned long *, unsigned long *, unsigned char **);
+static int (*pXFree)(void *);
+
+/* Return #f for an unavailable property, leaving an empty string as a valid selection. */
+static ptr x11_read_selection(Display *d, Window w, Atom property, Atom encoding, Bool delete_property) {
+  Atom type;
+  int format;
+  unsigned long items, bytes, remaining;
+  unsigned char *buf = NULL;
+  ptr p = Sfalse;
+
+  if (pXGetWindowProperty(d, w, property, 0, 0, False, encoding,
+                         &type, &format, &items, &bytes, &buf) == Success
+      && type == encoding && format == 8) {
+    /* XGetWindowProperty takes a length in 32-bit units, even for 8-bit text. */
+    long length = bytes / 4 + (bytes % 4 != 0);
+    if (buf != NULL) pXFree(buf);
+    buf = NULL;
+    if (pXGetWindowProperty(d, w, property, 0, length, delete_property, encoding,
+                           &type, &format, &items, &remaining, &buf) == Success
+        && type == encoding && format == 8 && remaining == 0
+        && items <= ((uptr)-1 >> 1)) {
+      if (encoding == XA_STRING) {
+        p = S_string(NULL, (iptr)items);
+        for (unsigned long i = 0; i < items; i += 1)
+          Sstring_set(p, i, buf[i]);
+      } else {
+        p = Sstring_utf8((const char *)buf, (iptr)items);
+      }
+    }
+  }
+  if (buf != NULL) pXFree(buf);
+  return p;
+}
 #endif /* LIBX11 */
 
 static ptr s_ee_get_clipboard(void) {
 #ifdef LIBX11
   static enum {UNINITIALIZED, INITIALIZED, FAILED} status = UNINITIALIZED;
   static int (*pXConvertSelection)(Display *, Atom, Atom, Atom, Window, Time);
+  static int (*pXDeleteProperty)(Display *, Window, Atom);
+  static int (*pXFlush)(Display *);
   static int (*pXPending)(Display *display);
   static int (*pXNextEvent)(Display *, XEvent *);
-  static int (*pXGetWindowProperty)(Display *, Window, Atom, long, long, Bool, Atom, Atom *, int *, unsigned long *, unsigned long *, unsigned char **);
-  static int (*pXFree)(void *);
 
   static Display *D;
   static Window R, W;
+  static Atom utf8_string;
 #endif /* LIBX11 */
 
-  ptr p = S_G.null_string;
+  ptr p = Sfalse;
 
 #ifdef LIBX11
   if (status == UNINITIALIZED) {
@@ -1215,74 +1251,70 @@ static ptr s_ee_get_clipboard(void) {
     Display *(*pXOpenDisplay)(char *);
     Window (*pXDefaultRootWindow)(Display *);
     Window (*pXCreateSimpleWindow)(Display *, Window, int, int, unsigned int, unsigned int, unsigned int, unsigned long, unsigned long);
+    Atom (*pXInternAtom)(Display *, const char *, Bool);
 
     status = (display_name = getenv("DISPLAY"))
           && (handle = dlopen(LIBX11, RTLD_NOW))
           && (pXOpenDisplay = (Display *(*)(char *display_name))dlsym(handle, "XOpenDisplay"))
           && (pXDefaultRootWindow = (Window (*)(Display *))dlsym(handle, "XDefaultRootWindow"))
           && (pXCreateSimpleWindow = (Window (*)(Display *, Window, int, int, unsigned int, unsigned int, unsigned int, unsigned long, unsigned long))dlsym(handle, "XCreateSimpleWindow"))
+          && (pXInternAtom = (Atom (*)(Display *, const char *, Bool))dlsym(handle, "XInternAtom"))
           && (pXConvertSelection = (int (*)(Display *, Atom, Atom, Atom, Window, Time))dlsym(handle, "XConvertSelection"))
+          && (pXDeleteProperty = (int (*)(Display *, Window, Atom))dlsym(handle, "XDeleteProperty"))
+          && (pXFlush = (int (*)(Display *))dlsym(handle, "XFlush"))
           && (pXPending = (int (*)(Display *display))dlsym(handle, "XPending"))
           && (pXNextEvent = (int (*)(Display *, XEvent *))dlsym(handle, "XNextEvent"))
           && (pXGetWindowProperty = (int (*)(Display *, Window, Atom, long, long, Bool, Atom, Atom *, int *, unsigned long *, unsigned long *, unsigned char **))dlsym(handle, "XGetWindowProperty"))
           && (pXFree = (int (*)(void *))dlsym(handle, "XFree"))
           && (D = pXOpenDisplay(display_name))
           && (R = pXDefaultRootWindow(D))
+          && (utf8_string = pXInternAtom(D, "UTF8_STRING", False)) != None
           && (W = pXCreateSimpleWindow(D, R, 0, 0, 1, 1, 0, 0, 0))
        ? INITIALIZED : FAILED;
   }
 
   if (status == INITIALIZED) {
     XEvent XE;
-    Window W2; Atom P;
-    Atom type;
-    int format;
-    unsigned long items, bytes, ignore_bytes;
-    unsigned char *buf;
+    Atom target = utf8_string;
     int timeout;
 
    /* flush late arrivals from previous requests, if any */
     while (pXPending(D)) pXNextEvent(D, &XE);
 
-    pXConvertSelection(D, XA_PRIMARY, XA_STRING, XA_STRING, W, CurrentTime);
+   /* The owner must see an absent property at the start of each conversion. */
+    pXDeleteProperty(D, W, target);
+    pXConvertSelection(D, XA_PRIMARY, target, target, W, CurrentTime);
 
    /* mini event loop to catch response, if any */
     timeout = 20; /* wait two seconds, 100ms at a time */
     for (;;) {
       if (pXPending(D)) {
         pXNextEvent(D, &XE);
-        if (XE.type == SelectionNotify) {
-          if (XE.xselection.property == None) {
-            W2 = R;
-            P = XA_CUT_BUFFER0;
-          } else {
-            W2 = XE.xselection.requestor;
-            P = XE.xselection.property;
+        if (XE.type == SelectionNotify && XE.xselection.requestor == W
+            && XE.xselection.selection == XA_PRIMARY && XE.xselection.target == target) {
+          Atom property = XE.xselection.property;
+          if (property == target)
+            p = x11_read_selection(D, W, property, target, True);
+          if (p != Sfalse) break;
+          pXDeleteProperty(D, W, target);
+          if (target == XA_STRING) {
+            if (property == None)
+              p = x11_read_selection(D, R, XA_CUT_BUFFER0, XA_STRING, False);
+            break;
           }
-
-          if (pXGetWindowProperty(D, W2, P, 0, 0, 0, AnyPropertyType,
-                  &type, &format, &items, &bytes, &buf) == Success
-              && type == XA_STRING
-              && format == 8) {
-            pXFree(buf);
-            if (pXGetWindowProperty(D, W2, P, 0, bytes, 0, AnyPropertyType,
-                  &type, &format, &items, &ignore_bytes, &buf) == Success
-                && type == XA_STRING
-                && format == 8) {
-              p = S_string((char *)buf, (iptr)bytes);
-            }
-          }
-
-          pXFree(buf);
-
-          break;
+          target = XA_STRING;
+          pXDeleteProperty(D, W, target);
+          pXConvertSelection(D, XA_PRIMARY, target, target, W, CurrentTime);
         }
       } else {
         int xfd;
         fd_set rfds;
         struct timeval tv;
 
-        if (timeout == 0) break;
+        if (timeout == 0) {
+          pXDeleteProperty(D, W, target);
+          break;
+        }
         xfd = ConnectionNumber(D);
         FD_ZERO(&rfds);
         FD_SET(xfd, &rfds);
@@ -1292,34 +1324,41 @@ static ptr s_ee_get_clipboard(void) {
         timeout -= 1;
       }
     }
+    pXFlush(D);
   }
 #endif /* LIBX11 */
 
 #ifdef MACOSX
-#define PBPASTEBUFSIZE 1024
-  if (p == S_G.null_string) {
-    char buf[PBPASTEBUFSIZE];
-    FILE *f = popen("/usr/bin/pbpaste", "r");
-    iptr i, n, m;
-    char *s;
+  if (p == Sfalse) {
+    /* pbpaste chooses its output encoding from the locale. */
+    FILE *f = popen("LC_ALL=en_US.UTF-8 /usr/bin/pbpaste", "r");
+    if (f != NULL) {
+      char buf[1024], *data = NULL;
+      const size_t max_length = (uptr)-1 >> 1;
+      size_t capacity = 0, length = 0, n;
+      int complete;
 
-    for (;;) {
-      ptr newp;
-      n = fread(buf, 1, PBPASTEBUFSIZE, f);
-      if (n == 0) break;
-      n += (m = Sstring_length(p));
-      newp = S_string(NULL, n);
-      for (i = 0; i != m; i += 1) Sstring_set(newp, i, Sstring_ref(p, i));
-      for (s = buf; i != n; i += 1, s += 1)
-        Sstring_set(newp, i, *s);
-      p = newp;
+      while ((n = fread(buf, 1, sizeof(buf), f)) != 0) {
+        if (length > max_length - n) break;
+        if (length + n > capacity) {
+          size_t new_capacity = capacity == 0 ? sizeof(buf) : capacity * 2;
+          char *new_data = realloc(data, new_capacity);
+          if (new_data == NULL) break;
+          data = new_data;
+          capacity = new_capacity;
+        }
+        memcpy(data + length, buf, n);
+        length += n;
+      }
+      complete = n == 0 && !ferror(f);
+      if (pclose(f) == 0 && complete && length != 0)
+        p = Sstring_utf8(data, (iptr)length);
+      free(data);
     }
-
-    fclose(f);
   }
 #endif /* MACOSX */
 
-  return p;
+  return p == Sfalse ? S_G.null_string : p;
 }
 
 static int s_ee_write_char(wchar_t wch) {
