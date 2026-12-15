@@ -408,6 +408,8 @@
       (if (or ascii? (and (ascii-string? prompt) (ascii-string? text)))
           (new-layout prompt text cols #f #f #f #f n)
           (let ([positions (make-vector (fx+ n 1) 0)]
+                ;; Nonnegative widths are cell counts. -1 prints '?' and
+                ;; -2 omits a scalar of a cluster replaced by '?'.
                 [widths (make-vector n)]
                 [cluster-starts (make-vector n)])
             ;; Positions measure the cells consumed by a prefix, including
@@ -446,12 +448,12 @@
                                     [else (glyph-width c)])]
                            [encoding
                             (cond
-                              [(and emoji-width (fx> emoji-width cols) (fx> i cluster-start)) 'skip]
+                              [(and emoji-width (fx> emoji-width cols) (fx> i cluster-start)) -2]
                               [(or (fx< width 0) (fx> width cols)
                                    (and (fx= width 0) (or (fx= i 0) (fx= i prefix))))
-                               'replace]
+                               -1]
                               [else width])]
-                           [width (case encoding [(skip) 0] [(replace) 1] [else width])]
+                           [width (case encoding [(-2) 0] [(-1) 1] [else encoding])]
                            [next-col (fx+ col width)]
                            [wrap? (fx> next-col cols)]
                            [row (if wrap? (fx+ row 1) row)]
@@ -492,10 +494,10 @@
           ((fx>= i end))
         (let* ([width (if ascii? 1 (vector-ref (layout-widths layout) i))]
                [marks? (and (not ascii?) (fx< (fx+ i 1) end)
-                            (eqv? (vector-ref (layout-widths layout) (fx+ i 1)) 0))])
+                            (fx= (vector-ref (layout-widths layout) (fx+ i 1)) 0))])
           (case width
-            [(skip) (void)]
-            [(replace) (ee-write-glyph #\? 1 marks?)]
+            [(-2) (void)]
+            [(-1) (ee-write-glyph #\? 1 marks?)]
             [else (ee-write-glyph (layout-char prompt text prefix i) width marks?)])))))
 
   (define (display-string-lines s on-line)
